@@ -29,7 +29,7 @@ import kotlin.IntArray
 
 class BackupManager(private val context: Context) {
     private val TAG = "BackupManager"
-    private val VERSION = 1
+    private val VERSION = 2
 
     private val sandboxManager = context.getSystemService(AxSandboxManager::class.java)
 
@@ -59,7 +59,8 @@ class BackupManager(private val context: Context) {
             for (userId in userIds) {
                 val lockablePackages = sandboxManager.getLockablePackages(userId) ?: emptyList()
                 val hiddenPackages = sandboxManager.getHiddenPackages(userId) ?: emptyList()
-                val allPackages = (lockablePackages + hiddenPackages).toSet()
+                val launcherHidden = sandboxManager.getHiddenFromLauncherPackages(userId) ?: emptyList()
+                val allPackages = (lockablePackages + hiddenPackages + launcherHidden).toSet()
 
                 for (packageName in allPackages) {
                     val appObj = JSONObject()
@@ -72,6 +73,7 @@ class BackupManager(private val context: Context) {
 
                     appObj.put("isLocked", isLocked)
                     appObj.put("isHidden", isHidden)
+                    appObj.put("hideFlags", sandboxManager.getHideFlags(packageName, userId))
                     appObj.put("isSandboxed", isSandboxed)
 
                     if (isSandboxed) {
@@ -155,7 +157,14 @@ class BackupManager(private val context: Context) {
                         sandboxManager.removeLockedApp(packageName, userId)
                     }
 
-                    sandboxManager.setPackageHidden(packageName, isHidden, userId)
+                    if (appObj.has("hideFlags")) {
+                        val mask = AxSandboxManager.HIDE_ALL
+                        val flags = appObj.getInt("hideFlags") and mask
+                        check(sandboxManager.updateHideFlags(packageName, userId, mask, flags) == flags)
+                    } else if (isHidden || sandboxManager.isPackageHidden(packageName, userId)) {
+                        // Version 1 did not store the separate launcher-only preference.
+                        sandboxManager.setPackageHidden(packageName, isHidden, userId)
+                    }
 
                     if (isSandboxed) {
                         sandboxManager.addSandboxedPackage(packageName, userId)

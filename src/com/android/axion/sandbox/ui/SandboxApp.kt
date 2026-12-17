@@ -192,7 +192,6 @@ data class AppInfo(
     val uid: Int,
     val isLocked: Boolean,
     val isHidden: Boolean,
-    val isLauncherHidden: Boolean,
     val isSandboxed: Boolean,
     val isSystem: Boolean = false,
     val userId: Int = 0,
@@ -204,7 +203,6 @@ data class AppInfo(
 private data class UserSandboxPackages(
     val locked: Set<String> = emptySet(),
     val hidden: Set<String> = emptySet(),
-    val launcherHidden: Set<String> = emptySet(),
     val sandboxed: Set<String> = emptySet()
 )
 
@@ -213,9 +211,8 @@ private fun AxSandboxManager?.getUserPackages(userId: Int): UserSandboxPackages 
     try {
         val locked = getLockedPackages(userId)?.toSet() ?: emptySet()
         val hidden = getHiddenPackages(userId)?.toSet() ?: emptySet()
-        val launcherHidden = getHiddenFromLauncherPackages(userId)?.toSet() ?: emptySet()
         val sandboxed = getSandboxedPackages(userId)?.toSet() ?: emptySet()
-        return UserSandboxPackages(locked, hidden, launcherHidden, sandboxed)
+        return UserSandboxPackages(locked, hidden, sandboxed)
     } catch (e: Exception) {
         return UserSandboxPackages()
     }
@@ -288,7 +285,6 @@ fun SandboxApp(
                                 uid = 0,
                                 isLocked = userPkgs.locked.contains(entry.packageName),
                                 isHidden = userPkgs.hidden.contains(entry.packageName),
-                                isLauncherHidden = userPkgs.launcherHidden.contains(entry.packageName),
                                 isSandboxed = userPkgs.sandboxed.contains(entry.packageName),
                                 isSystem = entry.isSystem,
                                 userId = entry.userId,
@@ -401,32 +397,6 @@ fun SandboxApp(
             onLockToggle = { app ->
                 scope.launch {
                     toggleAppLock(context, app.packageName, app.userId, !app.isLocked)
-                    reloadApps()
-                }
-            },
-            onHideToggle = { app ->
-                scope.launch {
-                    val nextHideState = !app.isHidden
-                    toggleAppHidden(context, app.packageName, app.userId, nextHideState)
-                    if (nextHideState) {
-                        toggleAppLauncherHidden(context, app.packageName, app.userId, false)
-                        selectedApp = app.copy(isHidden = true, isLauncherHidden = false)
-                    } else {
-                        selectedApp = app.copy(isHidden = false)
-                    }
-                    reloadApps()
-                }
-            },
-            onLauncherHideToggle = { app ->
-                scope.launch {
-                    val nextLauncherHideState = !app.isLauncherHidden
-                    toggleAppLauncherHidden(context, app.packageName, app.userId, nextLauncherHideState)
-                    if (nextLauncherHideState) {
-                        toggleAppHidden(context, app.packageName, app.userId, false)
-                        selectedApp = app.copy(isLauncherHidden = true, isHidden = false)
-                    } else {
-                        selectedApp = app.copy(isLauncherHidden = false)
-                    }
                     reloadApps()
                 }
             },
@@ -953,38 +923,69 @@ private fun SpoofSettingsDropdown(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun HideSettingsDropdown(
-    app: AppInfo,
-    onHideToggle: (AppInfo) -> Unit,
-    onLauncherHideToggle: (AppInfo) -> Unit
-) {
-    val expanded = remember(app.packageName, app.userId) { app.isHidden || app.isLauncherHidden }
-
-    PreferenceGroup(
-        title = stringResource(R.string.hide_settings_title),
-        collapsible = true,
-        initiallyExpanded = expanded,
-    ) {
-        item {
-            SwitchPreference(
-                title = stringResource(R.string.hide_app_title),
-                summary = if (app.isHidden) stringResource(R.string.hide_app_description_on)
-                else stringResource(R.string.hide_app_description_off),
-                checked = app.isHidden,
-                onCheckedChange = { onHideToggle(app) },
-            )
+private fun HideSettingsDropdown(app: AppInfo) {
+    val context = LocalContext.current
+    val manager = remember(context) {
+        context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager
+    } ?: return
+    androidx.compose.runtime.key(app.key) {
+        var flags by remember { mutableStateOf<Int?>(null) }
+        fun reportFailure() {
+            android.widget.Toast.makeText(context, R.string.hide_update_failed,
+                android.widget.Toast.LENGTH_SHORT).show()
         }
-        item {
-            SwitchPreference(
-                title = stringResource(R.string.hide_from_launcher_title),
-                summary = if (app.isLauncherHidden) stringResource(R.string.hide_from_launcher_description_on)
-                else stringResource(R.string.hide_from_launcher_description_off),
-                checked = app.isLauncherHidden,
-                onCheckedChange = { onLauncherHideToggle(app) },
-            )
+        LaunchedEffect(manager, app.key) {
+            flags = withContext(Dispatchers.IO) {
+                runCatching { manager.getHideFlags(app.packageName, app.userId) }.getOrNull()
+            }
+            if (flags == null) reportFailure()
+        }
+        PreferenceGroup(
+            title = stringResource(R.string.action_hide),
+            collapsible = true,
+            initiallyExpanded = false,
+        ) {
+            hideOptions.forEach { option ->
+                item {
+                    SwitchPreference(
+                        title = stringResource(option.title),
+                        summary = stringResource(option.summary),
+                        checked = ((flags ?: 0) and option.bit) != 0,
+                        enabled = flags != null,
+                        onCheckedChange = { enabled ->
+                            val requested = if (enabled) option.bit else 0
+                            try {
+                                val result = manager.updateHideFlags(
+                                    app.packageName, app.userId, option.bit, requested
+                                )
+                                flags = result
+                                if ((result and option.bit) != requested) reportFailure()
+                            } catch (e: RuntimeException) {
+                                Log.e(TAG, "Unable to update Sandbox hide settings", e)
+                                reportFailure()
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 }
+
+private data class HideOption(val bit: Int, val title: Int, val summary: Int)
+
+private val hideOptions = listOf(
+    HideOption(AxSandboxManager.HIDE_LAUNCHER, R.string.hide_from_launcher_title,
+        R.string.hide_from_launcher_description_off),
+    HideOption(AxSandboxManager.HIDE_DISCOVERY, R.string.hide_discovery_title,
+        R.string.hide_discovery_summary),
+    HideOption(AxSandboxManager.BLOCK_LAUNCHES, R.string.hide_launches_title,
+        R.string.hide_launches_summary),
+    HideOption(AxSandboxManager.HIDE_NOTIFICATIONS, R.string.hide_notifications_title,
+        R.string.hide_notifications_summary),
+    HideOption(AxSandboxManager.HIDE_INSTALL_SOURCE, R.string.hide_source_title,
+        R.string.hide_source_summary),
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -992,8 +993,6 @@ fun AppDetailScreen(
     app: AppInfo,
     onBackClick: () -> Unit,
     onLockToggle: (AppInfo) -> Unit,
-    onHideToggle: (AppInfo) -> Unit,
-    onLauncherHideToggle: (AppInfo) -> Unit,
     onSandboxToggle: (AppInfo) -> Unit,
     onLaunch: (AppInfo) -> Unit,
     isSecuritySetup: Boolean = false
@@ -1061,11 +1060,7 @@ fun AppDetailScreen(
                 }
 
                 item {
-                    HideSettingsDropdown(
-                        app = app,
-                        onHideToggle = onHideToggle,
-                        onLauncherHideToggle = onLauncherHideToggle
-                    )
+                    HideSettingsDropdown(app)
                 }
             }
 
@@ -1116,10 +1111,18 @@ fun AppsTab(
     var showBottomSheet by remember { mutableStateOf(false) }
     var showSystemApps by rememberSaveable { mutableStateOf(false) }
 
-    val privateApps = remember(apps) { apps.filter { it.isLocked || it.isHidden } }
-    val sandboxedApps = remember(apps) { apps.filter { it.isSandboxed && !it.isLocked && !it.isHidden } }
-    val regularApps = remember(apps) { apps.filter { !it.isLocked && !it.isHidden && !it.isSandboxed && !it.isSystem } }
-    val systemApps = remember(apps) { apps.filter { !it.isLocked && !it.isHidden && !it.isSandboxed && it.isSystem } }
+    val privateApps = remember(apps, isSecuritySetup) {
+        if (isSecuritySetup) apps.filter { it.isLocked || it.isHidden } else emptyList()
+    }
+    val sandboxedApps = remember(apps, isSecuritySetup) {
+        apps.filter { it.isSandboxed && !it.isLocked && (!isSecuritySetup || !it.isHidden) }
+    }
+    val regularApps = remember(apps, isSecuritySetup) {
+        apps.filter { !it.isLocked && (!isSecuritySetup || !it.isHidden) && !it.isSandboxed && !it.isSystem }
+    }
+    val systemApps = remember(apps, isSecuritySetup) {
+        apps.filter { !it.isLocked && (!isSecuritySetup || !it.isHidden) && !it.isSandboxed && it.isSystem }
+    }
 
     val effectiveExpanded = isPrivateUnlocked && isPrivateAreaExpanded
 
@@ -1127,32 +1130,6 @@ fun AppsTab(
         scope.launch {
             toggleAppLock(context, app.packageName, app.userId, !app.isLocked)
             selectedApp = app.copy(isLocked = !app.isLocked)
-        }
-    }
-
-    val onHideToggle: (AppInfo) -> Unit = { app ->
-        scope.launch {
-            val nextHideState = !app.isHidden
-            toggleAppHidden(context, app.packageName, app.userId, nextHideState)
-            if (nextHideState) {
-                toggleAppLauncherHidden(context, app.packageName, app.userId, false)
-                selectedApp = app.copy(isHidden = true, isLauncherHidden = false)
-            } else {
-                selectedApp = app.copy(isHidden = false)
-            }
-        }
-    }
-
-    val onLauncherHideToggle: (AppInfo) -> Unit = { app ->
-        scope.launch {
-            val nextLauncherHideState = !app.isLauncherHidden
-            toggleAppLauncherHidden(context, app.packageName, app.userId, nextLauncherHideState)
-            if (nextLauncherHideState) {
-                toggleAppHidden(context, app.packageName, app.userId, false)
-                selectedApp = app.copy(isLauncherHidden = true, isHidden = false)
-            } else {
-                selectedApp = app.copy(isLauncherHidden = false)
-            }
         }
     }
 
@@ -1176,8 +1153,6 @@ fun AppsTab(
             AppQuickActionsSheet(
                 app = selectedApp!!,
                 onLockToggle = onLockToggle,
-                onHideToggle = onHideToggle,
-                onLauncherHideToggle = onLauncherHideToggle,
                 onSandboxToggle = onSandboxToggle,
                 onLaunch = { app -> launchApp(context, app.packageName, app.userId) },
                 onDismiss = onSheetDismiss,
@@ -1613,8 +1588,6 @@ private fun AppGridItem(
 private fun AppQuickActionsSheet(
     app: AppInfo,
     onLockToggle: (AppInfo) -> Unit,
-    onHideToggle: (AppInfo) -> Unit,
-    onLauncherHideToggle: (AppInfo) -> Unit,
     onSandboxToggle: (AppInfo) -> Unit,
     onLaunch: (AppInfo) -> Unit,
     onDismiss: () -> Unit
@@ -1669,11 +1642,7 @@ private fun AppQuickActionsSheet(
         }
 
         item {
-            HideSettingsDropdown(
-                app = app,
-                onHideToggle = onHideToggle,
-                onLauncherHideToggle = onLauncherHideToggle
-            )
+            HideSettingsDropdown(app)
         }
 
             item {
@@ -2032,24 +2001,6 @@ private suspend fun toggleAppLock(context: Context, packageName: String, userId:
         if (lock) sandboxManager.addLockedApp(packageName, userId) else sandboxManager.removeLockedApp(packageName, userId)
     } catch (e: Exception) {
         Log.e(TAG, "Error toggling app lock for $packageName", e)
-    }
-}
-
-private suspend fun toggleAppHidden(context: Context, packageName: String, userId: Int, hidden: Boolean) = withContext(Dispatchers.IO) {
-    try {
-        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager ?: return@withContext
-        sandboxManager.setPackageHidden(packageName, hidden, userId)
-    } catch (e: Exception) {
-        Log.e(TAG, "Error toggling app hidden for $packageName", e)
-    }
-}
-
-private suspend fun toggleAppLauncherHidden(context: Context, packageName: String, userId: Int, hidden: Boolean) = withContext(Dispatchers.IO) {
-    try {
-        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager ?: return@withContext
-        sandboxManager.setPackageHiddenFromLauncher(packageName, hidden, userId)
-    } catch (e: Exception) {
-        Log.e(TAG, "Error toggling app launcher hidden for $packageName", e)
     }
 }
 
